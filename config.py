@@ -4,14 +4,20 @@ from datetime import timedelta
 class Config:
     # Chave secreta para sessões Flask
     SECRET_KEY = os.environ.get('SECRET_KEY') or 'sua-chave-secreta-muito-secreta-aqui-2025'
-    
-    # Configurações do banco de dados PostgreSQL
+    '''
+      # Configurações do banco de dados PostgreSQL
     DB_HOST = '100.111.89.45'
     DB_NAME = 'englife_db'
     DB_USER = 'englife_user'
     DB_PASSWORD = '449140'
     DB_PORT = 5432
- 
+    '''
+    DB_HOST = 'dpg-da2dthrm8hqs73emp9og-a.virginia-postgres.render.com'
+    DB_NAME = 'englife_db'
+    DB_USER = 'englife'
+    DB_PASSWORD = 'WSXCkriE7Mpr5EEafkR5PWtgVk4pxp9M'
+    DB_PORT = 5432
+
 
 
     # Configurações de sessão

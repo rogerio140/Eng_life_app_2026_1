@@ -7,19 +7,17 @@ class Database:
         self.connection = None
 
     def get_connection(self):
-        """Estabelece conexão com o banco de dados"""
+        """Estabelece uma nova conexão com o banco de dados (segura para requisições concorrentes)"""
         try:
-            if not self.connection or self.connection.closed:
-                self.connection = psycopg.connect(
-                    host=Config.DB_HOST,
-                    dbname=Config.DB_NAME,
-                    user=Config.DB_USER,
-                    password=Config.DB_PASSWORD,
-                    port=Config.DB_PORT,
-                    connect_timeout=10
-                )
-                print(f"✅ Conectado ao banco: {Config.DB_HOST}:{Config.DB_PORT}/{Config.DB_NAME}")
-            return self.connection
+            conn = psycopg.connect(
+                host=Config.DB_HOST,
+                dbname=Config.DB_NAME,
+                user=Config.DB_USER,
+                password=Config.DB_PASSWORD,
+                port=Config.DB_PORT,
+                connect_timeout=10
+            )
+            return conn
         except Exception as e:
             print(f"❌ Erro de conexão com o banco {Config.DB_HOST}:{Config.DB_PORT}: {e}")
             return None

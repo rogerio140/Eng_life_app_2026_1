@@ -1,16 +1,54 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify
+from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, make_response
 from database import Database
 from config import Config
 import hashlib
 import secrets
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify
-from database import Database
-from config import Config
-import hashlib
-import secrets
-from datetime import datetime, timedelta  # ← ADICIONE ESTA LINHA!
-# No topo do arquivo, junto com as outras importações
-from psycopg2.extras import RealDictCursor
+from datetime import datetime, timedelta
+from psycopg.rows import dict_row
+from functools import wraps
+import io
+import json
+import re
+import traceback
+
+STATUS_TIMEOUT_MINUTOS = 2  # Tempo máximo sem comunicação para considerar equipamento online
+
+
+def normalizar_mac(mac):
+    """Normaliza endereço MAC removendo espaços e convertendo para maiúsculas"""
+    if not mac:
+        return ''
+    return str(mac).strip().upper()
+
+
+def extrair_mac(fonte, nested_key=None):
+    """Extrai e normaliza MAC aceitando tanto 'mac' quanto 'mac_address'"""
+    if not fonte:
+        return ''
+    if nested_key and isinstance(fonte, dict):
+        bloco = fonte.get(nested_key)
+        if isinstance(bloco, dict):
+            mac = bloco.get('mac') or bloco.get('mac_address')
+            if mac:
+                return normalizar_mac(mac)
+    if hasattr(fonte, 'get'):
+        mac = fonte.get('mac') or fonte.get('mac_address')
+        if mac:
+            return normalizar_mac(mac)
+    return ''
+
+
+def limite_tempo_online(timeout_minutos=STATUS_TIMEOUT_MINUTOS):
+    """Retorna o timestamp limite (no mesmo fuso de datetime.now()) para considerar equipamento online"""
+    return datetime.now() - timedelta(minutes=timeout_minutos)
+
+
+def calcular_status_online(ultima_comunicacao, timeout_minutos=STATUS_TIMEOUT_MINUTOS):
+    """Calcula status real online/offline baseado na última comunicação"""
+    if not ultima_comunicacao:
+        return False
+    agora = datetime.now(ultima_comunicacao.tzinfo) if getattr(ultima_comunicacao, 'tzinfo', None) else datetime.now()
+    return (agora - ultima_comunicacao).total_seconds() <= (timeout_minutos * 60)
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = Config.SECRET_KEY
@@ -169,8 +207,13 @@ def dashboard():
                 cursor.execute("SELECT COUNT(*) FROM dispositivos")
                 total_equipamentos = cursor.fetchone()[0]
                 
-                # Equipamentos online
-                cursor.execute("SELECT COUNT(*) FROM dispositivos WHERE online = true")
+                # Equipamentos online (baseado na última comunicação real)
+                limite_online = limite_tempo_online()
+                cursor.execute("""
+                    SELECT COUNT(*) FROM dispositivos
+                    WHERE ultima_comunicacao IS NOT NULL
+                      AND ultima_comunicacao > %s
+                """, (limite_online,))
                 equipamentos_online = cursor.fetchone()[0]
                 
                 # Total de usuários
@@ -195,7 +238,14 @@ def dashboard():
                 
                 # Últimos equipamentos cadastrados
                 cursor.execute("""
-                    SELECT d.id, d.nome, d.tipo, d.online, l.nome as localizacao_nome,
+                    SELECT d.id, d.nome, d.tipo,
+                           CASE
+                               WHEN d.ultima_comunicacao IS NOT NULL
+                                AND d.ultima_comunicacao > %s
+                               THEN true
+                               ELSE false
+                           END as online,
+                           l.nome as localizacao_nome,
                            CASE 
                                WHEN a.id IS NOT NULL THEN 'alimentador'
                                WHEN dl.id IS NOT NULL THEN 'datalogger'
@@ -207,7 +257,7 @@ def dashboard():
                     LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id
                     ORDER BY d.created_at DESC
                     LIMIT 5
-                """)
+                """, (limite_online,))
                 ultimos_equipamentos = cursor.fetchall()
                 
             else:
@@ -232,14 +282,17 @@ def dashboard():
                 """, (usuario_id,))
                 total_equipamentos = cursor.fetchone()[0]
                 
-                # Equipamentos online do usuário
+                # Equipamentos online do usuário (baseado na última comunicação real)
+                limite_online = limite_tempo_online()
                 cursor.execute("""
                     SELECT COUNT(DISTINCT d.id)
                     FROM dispositivos d
                     JOIN localizacoes l ON d.localizacao_id = l.id
                     JOIN usuario_localizacao ul ON l.id = ul.localizacao_id
-                    WHERE ul.usuario_id = %s AND d.online = true
-                """, (usuario_id,))
+                    WHERE ul.usuario_id = %s
+                      AND d.ultima_comunicacao IS NOT NULL
+                      AND d.ultima_comunicacao > %s
+                """, (usuario_id, limite_online))
                 equipamentos_online = cursor.fetchone()[0]
                 
                 # Total de usuários (apenas o próprio para usuários normais)
@@ -269,7 +322,14 @@ def dashboard():
                 
                 # Últimos equipamentos do usuário
                 cursor.execute("""
-                    SELECT d.id, d.nome, d.tipo, d.online, l.nome as localizacao_nome,
+                    SELECT d.id, d.nome, d.tipo,
+                           CASE
+                               WHEN d.ultima_comunicacao IS NOT NULL
+                                AND d.ultima_comunicacao > %s
+                               THEN true
+                               ELSE false
+                           END as online,
+                           l.nome as localizacao_nome,
                            CASE 
                                WHEN a.id IS NOT NULL THEN 'alimentador'
                                WHEN dl.id IS NOT NULL THEN 'datalogger'
@@ -283,7 +343,7 @@ def dashboard():
                     WHERE ul.usuario_id = %s
                     ORDER BY d.created_at DESC
                     LIMIT 5
-                """, (usuario_id,))
+                """, (limite_online, usuario_id))
                 ultimos_equipamentos = cursor.fetchall()
             
             # Calcular porcentagem de equipamentos online
@@ -364,11 +424,6 @@ def health_check():
 # ====================
 
 @app.before_request
-# ====================
-# MIDDLEWARE - Verificar autenticação
-# ====================
-
-@app.before_request
 def check_authentication():
     """Verifica autenticação para rotas protegidas
     
@@ -413,8 +468,8 @@ def equipamentos():
     
     try:
         with conn.cursor() as cursor:
-            # Definir timeout para considerar offline (2 minutos sem comunicação)
-            timeout_minutos = 2
+            # Definir limite de tempo para considerar offline (2 minutos sem comunicação)
+            limite_online = limite_tempo_online()
             
             if session['usuario_tipo'] == 'admin':
                 # Admin vê todos os dispositivos
@@ -441,7 +496,7 @@ def equipamentos():
                         -- Calcular status real baseado na última comunicação
                         CASE 
                             WHEN d.ultima_comunicacao IS NULL THEN false
-                            WHEN d.ultima_comunicacao > NOW() - INTERVAL '%s minutes' THEN true
+                            WHEN d.ultima_comunicacao > %s THEN true
                             ELSE false
                         END as online_real
                     FROM dispositivos d
@@ -449,7 +504,7 @@ def equipamentos():
                     LEFT JOIN alimentadores a ON d.id = a.dispositivo_id
                     LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id
                     ORDER BY d.nome
-                """, (timeout_minutos,))
+                """, (limite_online,))
             else:
                 # Usuário normal vê apenas dispositivos das suas localizações
                 cursor.execute("""
@@ -475,7 +530,7 @@ def equipamentos():
                         -- Calcular status real baseado na última comunicação
                         CASE 
                             WHEN d.ultima_comunicacao IS NULL THEN false
-                            WHEN d.ultima_comunicacao > NOW() - INTERVAL '%s minutes' THEN true
+                            WHEN d.ultima_comunicacao > %s THEN true
                             ELSE false
                         END as online_real
                     FROM dispositivos d
@@ -485,7 +540,7 @@ def equipamentos():
                     LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id
                     WHERE ul.usuario_id = %s
                     ORDER BY d.nome
-                """, (timeout_minutos, session['usuario_id']))
+                """, (limite_online, session['usuario_id']))
             
             dispositivos_raw = cursor.fetchall()
             
@@ -522,14 +577,12 @@ def equipamentos():
             
     except Exception as e:
         print(f"❌ Erro ao buscar dispositivos: {e}")
-        import traceback
         traceback.print_exc()
         dispositivos_dict = []
     finally:
         conn.close()
     
     return render_template('equipamentos.html', dispositivos=dispositivos_dict)
-
 
 
 @app.route('/equipamentos/cadastrar')
@@ -584,7 +637,6 @@ def cadastrar_equipamento():
     return render_template('cadastrar_equipamento.html', localizacoes=localizacoes_dict)
 
 
-
 @app.route('/equipamentos/salvar', methods=['POST'])
 def salvar_equipamento():
     """Salva um novo equipamento"""
@@ -595,7 +647,7 @@ def salvar_equipamento():
     try:
         nome = request.form['nome']
         descricao = request.form.get('descricao', '')
-        mac_address = request.form['mac_address']
+        mac_address = normalizar_mac(request.form['mac_address'])
         ip_address = request.form.get('ip_address', '')
         tipo = request.form['tipo']
         modelo = request.form.get('modelo', '')
@@ -625,7 +677,7 @@ def salvar_equipamento():
                     return redirect(url_for('cadastrar_equipamento'))
             
             # Verificar se MAC Address já existe
-            cursor.execute("SELECT id FROM dispositivos WHERE mac_address = %s", (mac_address,))
+            cursor.execute("SELECT id FROM dispositivos WHERE UPPER(TRIM(mac_address)) = %s", (mac_address,))
             if cursor.fetchone():
                 flash('MAC Address já está em uso. Por favor, use um endereço único.', 'danger')
                 return redirect(url_for('cadastrar_equipamento'))
@@ -822,6 +874,7 @@ def ver_equipamento(dispositivo_id):
             ]
             
             dispositivo_dict = dict(zip(colunas, dispositivo))
+            dispositivo_dict['online'] = calcular_status_online(dispositivo_dict.get('ultima_comunicacao'))
             
             # Garantir valores padrão
             if not dispositivo_dict.get('localizacao_nome') or dispositivo_dict.get('localizacao_nome') == 'None':
@@ -831,7 +884,6 @@ def ver_equipamento(dispositivo_id):
             if dispositivo_dict['tipo_especifico'] == 'alimentador':
                 if dispositivo_dict.get('intervalo_alimentacao') and dispositivo_dict.get('horario_inicio') and dispositivo_dict.get('horario_fim'):
                     try:
-                        from datetime import datetime
                         inicio = datetime.strptime(dispositivo_dict['horario_inicio'], '%H:%M')
                         fim = datetime.strptime(dispositivo_dict['horario_fim'], '%H:%M')
                         minutos_total = (fim - inicio).seconds // 60
@@ -875,7 +927,6 @@ def ver_equipamento(dispositivo_id):
             
     except Exception as e:
         print(f"❌ Erro ao buscar equipamento: {e}")
-        import traceback
         traceback.print_exc()
         flash('Erro ao carregar equipamento.', 'danger')
         return redirect(url_for('equipamentos'))
@@ -980,7 +1031,6 @@ def obter_horarios_alimentador(alimentador_id):
             
     except Exception as e:
         print(f"❌ Erro ao obter horários: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
     finally:
@@ -1176,7 +1226,6 @@ def localizacoes():
             
     except Exception as e:
         print(f"❌ Erro ao buscar localizações: {e}")
-        import traceback
         traceback.print_exc()
         localizacoes_dict = []
     finally:
@@ -1311,8 +1360,8 @@ def ver_localizacao(localizacao_id):
             colunas = ['id', 'nome', 'descricao', 'tipo', 'created_at', 'total_equipamentos', 'total_usuarios']
             localizacao_dict = dict(zip(colunas, localizacao))
             
-            # Buscar equipamentos da localização com status CORRIGIDO
-            timeout_minutos = 2  # 2 minutos sem heartbeat = offline
+            # Buscar equipamentos da localização com status CORRIGIDO (mesmo fuso de datetime.now())
+            limite_online = limite_tempo_online()
             
             cursor.execute("""
                 SELECT 
@@ -1326,7 +1375,7 @@ def ver_localizacao(localizacao_id):
                     -- Calcular status REAL baseado na última comunicação
                     CASE 
                         WHEN d.ultima_comunicacao IS NULL THEN false
-                        WHEN d.ultima_comunicacao > NOW() - INTERVAL '%s minutes' THEN true
+                        WHEN d.ultima_comunicacao > %s THEN true
                         ELSE false
                     END as online_real
                 FROM dispositivos d
@@ -1334,7 +1383,7 @@ def ver_localizacao(localizacao_id):
                 LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id
                 WHERE d.localizacao_id = %s
                 ORDER BY d.nome
-            """, (timeout_minutos, localizacao_id))
+            """, (limite_online, localizacao_id))
             
             equipamentos_raw = cursor.fetchall()
             
@@ -1357,7 +1406,6 @@ def ver_localizacao(localizacao_id):
             
     except Exception as e:
         print(f"❌ Erro ao buscar localização: {e}")
-        import traceback
         traceback.print_exc()
         flash('Erro ao carregar localização.', 'danger')
         return redirect(url_for('localizacoes'))
@@ -1645,8 +1693,6 @@ def redefinir_senha_usuario(usuario_id):
     return redirect(url_for('editar_usuario', usuario_id=usuario_id))
 
 
-
-
 @app.route('/usuarios/<int:usuario_id>/editar')
 def editar_usuario(usuario_id):
     """Formulário para editar usuário (apenas admin)"""
@@ -1725,7 +1771,6 @@ def editar_usuario(usuario_id):
     return render_template('editar_usuario.html', 
                          usuario=usuario_dict, 
                          localizacoes=localizacoes_dict)
-
 
 
 @app.route('/usuarios/<int:usuario_id>/excluir', methods=['POST'])
@@ -1912,7 +1957,6 @@ def obter_dados_relatorio_get(datalogger_id):
             
     except Exception as e:
         print(f"❌ Erro ao buscar dados do relatório: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
     finally:
@@ -1936,7 +1980,7 @@ def relatorios():
                 # Admin vê todos os dataloggers
                 cursor.execute("""
                     SELECT d.id, d.nome, l.nome as localizacao_nome, dl.quantidade_sensores,
-                           d.mac_address, d.online
+                           d.mac_address, d.online, d.ultima_comunicacao
                     FROM dispositivos d
                     JOIN dataloggers dl ON d.id = dl.dispositivo_id
                     JOIN localizacoes l ON d.localizacao_id = l.id
@@ -1947,7 +1991,7 @@ def relatorios():
                 # Usuário normal vê apenas dataloggers das suas localizações
                 cursor.execute("""
                     SELECT d.id, d.nome, l.nome as localizacao_nome, dl.quantidade_sensores,
-                           d.mac_address, d.online
+                           d.mac_address, d.online, d.ultima_comunicacao
                     FROM dispositivos d
                     JOIN dataloggers dl ON d.id = dl.dispositivo_id
                     JOIN localizacoes l ON d.localizacao_id = l.id
@@ -1959,11 +2003,12 @@ def relatorios():
             dataloggers_raw = cursor.fetchall()
             
             # Converter para lista de dicionários
-            colunas = ['id', 'nome', 'localizacao_nome', 'quantidade_sensores', 'mac_address', 'online']
+            colunas = ['id', 'nome', 'localizacao_nome', 'quantidade_sensores', 'mac_address', 'online', 'ultima_comunicacao']
             dataloggers_dict = []
             
             for datalogger in dataloggers_raw:
                 datalogger_dict = dict(zip(colunas, datalogger))
+                datalogger_dict['online'] = calcular_status_online(datalogger_dict.get('ultima_comunicacao'))
                 
                 # Buscar período de dados disponíveis para este datalogger
                 cursor.execute("""
@@ -2214,7 +2259,6 @@ def obter_dados_relatorio():
         
     except Exception as e:
         print(f"❌ Erro ao buscar dados do relatório: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
@@ -2286,7 +2330,6 @@ def obter_periodo_datalogger(datalogger_id):
         return jsonify({'error': str(e)}), 500
     finally:
         conn.close()
-
 
 
 @app.route('/relatorios/resumo')
@@ -2485,7 +2528,6 @@ def teste_dados_relatorio(datalogger_id):
             
     except Exception as e:
         print(f"❌ Erro no teste de dados: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
     finally:
@@ -2544,8 +2586,6 @@ def verificar_dados():
         conn.close()
 
 
-
-
 # ====================
 # ROTAS PARA RECEBER DADOS DOS DATALOGGERS
 # ====================
@@ -2582,13 +2622,13 @@ def receber_leitura_datalogger():
         data = request.get_json()
         
         # Validar campos obrigatórios
-        if not data or 'mac_address' not in data or 'leituras' not in data:
+        mac_address = extrair_mac(data)
+        if not data or not mac_address or 'leituras' not in data:
             return jsonify({
                 'status': 'erro',
-                'mensagem': 'Campos obrigatórios: mac_address e leituras'
+                'mensagem': 'Campos obrigatórios: mac_address (ou mac) e leituras'
             }), 400
         
-        mac_address = data['mac_address'].strip().upper()
         leituras = data['leituras']
         
         if not leituras:
@@ -2605,12 +2645,12 @@ def receber_leitura_datalogger():
             }), 500
         
         with conn.cursor() as cursor:
-            # Verificar se o datalogger existe e está ativo
+            # Verificar se o datalogger existe (permite reconexão mesmo se estava offline)
             cursor.execute("""
                 SELECT d.id, d.nome, dl.id as datalogger_id, d.localizacao_id
                 FROM dispositivos d
                 JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger' AND d.online = true
+                WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'datalogger'
             """, (mac_address,))
             
             datalogger = cursor.fetchone()
@@ -2796,10 +2836,12 @@ def atualizar_status_datalogger():
             return jsonify({'status': 'erro', 'mensagem': 'Content-Type deve ser application/json'}), 400
         
         data = request.get_json()
-        mac_address = data.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(data)
         status = data.get('status', 'online')
         versao_firmware = data.get('versao_firmware', '')
         sensores_ativos = data.get('sensores_ativos')
+        intervalo_leitura = data.get('intervalo_leitura')
+        nome_device = data.get('nome')
         
         if not mac_address:
             return jsonify({'status': 'erro', 'mensagem': 'mac_address é obrigatório'}), 400
@@ -2812,7 +2854,7 @@ def atualizar_status_datalogger():
             # Verificar se dispositivo existe
             cursor.execute("""
                 SELECT id FROM dispositivos 
-                WHERE mac_address = %s AND tipo = 'datalogger'
+                WHERE UPPER(TRIM(mac_address)) = %s AND tipo = 'datalogger'
             """, (mac_address,))
             
             dispositivo = cursor.fetchone()
@@ -2822,20 +2864,38 @@ def atualizar_status_datalogger():
             
             dispositivo_id = dispositivo[0]
             
-            # Atualizar status
-            cursor.execute("""
-                UPDATE dispositivos 
-                SET online = %s, ultima_comunicacao = %s, versao_firmware = %s
-                WHERE id = %s
-            """, (status == 'online', datetime.now(), versao_firmware, dispositivo_id))
+            # Atualizar status (e nome se informado na sincronização inicial)
+            if nome_device:
+                cursor.execute("""
+                    UPDATE dispositivos 
+                    SET online = %s, ultima_comunicacao = %s, versao_firmware = %s, nome = %s
+                    WHERE id = %s
+                """, (status == 'online', datetime.now(), versao_firmware, nome_device, dispositivo_id))
+            else:
+                cursor.execute("""
+                    UPDATE dispositivos 
+                    SET online = %s, ultima_comunicacao = %s, versao_firmware = %s
+                    WHERE id = %s
+                """, (status == 'online', datetime.now(), versao_firmware, dispositivo_id))
             
-            # Atualizar contagem de sensores se fornecida
+            # Atualizar contagem de sensores e intervalo_leitura se fornecidos
             if sensores_ativos is not None:
                 cursor.execute("""
                     UPDATE dataloggers 
                     SET quantidade_sensores = %s
                     WHERE dispositivo_id = %s
                 """, (sensores_ativos, dispositivo_id))
+
+            if intervalo_leitura is not None:
+                try:
+                    interv_int = max(5, int(intervalo_leitura))
+                    cursor.execute("""
+                        UPDATE dataloggers
+                        SET intervalo_leitura = %s
+                        WHERE dispositivo_id = %s
+                    """, (interv_int, dispositivo_id))
+                except (TypeError, ValueError):
+                    pass
             
             conn.commit()
             
@@ -2861,7 +2921,7 @@ def obter_config_datalogger():
     Parâmetros: mac_address
     """
     try:
-        mac_address = request.args.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(request.args)
         
         if not mac_address:
             return jsonify({'status': 'erro', 'mensagem': 'mac_address é obrigatório'}), 400
@@ -2871,12 +2931,14 @@ def obter_config_datalogger():
             return jsonify({'status': 'erro', 'mensagem': 'Erro de conexão com o banco'}), 500
         
         with conn.cursor() as cursor:
-            # Buscar configuração do datalogger
+            # Buscar configuração do datalogger + localização
             cursor.execute("""
-                SELECT dl.intervalo_leitura, d.nome
+                SELECT dl.intervalo_leitura, d.nome, d.localizacao_id,
+                       COALESCE(l.nome, ''), COALESCE(l.tipo, 'estufa')
                 FROM dispositivos d
                 JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
+                LEFT JOIN localizacoes l ON d.localizacao_id = l.id
+                WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'datalogger'
             """, (mac_address,))
             
             datalogger = cursor.fetchone()
@@ -2884,7 +2946,7 @@ def obter_config_datalogger():
             if not datalogger:
                 return jsonify({'status': 'erro', 'mensagem': 'Datalogger não encontrado'}), 404
             
-            intervalo_leitura, nome = datalogger
+            intervalo_leitura, nome, localizacao_id, localizacao_nome, localizacao_tipo = datalogger
             
             # Buscar sensores ativos
             cursor.execute("""
@@ -2893,7 +2955,7 @@ def obter_config_datalogger():
                 WHERE datalogger_id = (
                     SELECT dl.id FROM dataloggers dl
                     JOIN dispositivos d ON dl.dispositivo_id = d.id
-                    WHERE d.mac_address = %s
+                    WHERE UPPER(TRIM(d.mac_address)) = %s
                 ) AND ativo = true
             """, (mac_address,))
             
@@ -2908,13 +2970,31 @@ def obter_config_datalogger():
                     'unidade': sensor[3],
                     'posicao': sensor[4]
                 })
+
+            # Buscar limites de temperatura da localização
+            limites = {}
+            if localizacao_id:
+                cursor.execute("""
+                    SELECT tipo_sensor, minimo, maximo
+                    FROM limites_temperatura
+                    WHERE localizacao_id = %s
+                """, (localizacao_id,))
+                for tipo_s, minimo, maximo in cursor.fetchall():
+                    limites[tipo_s] = {
+                        'min': float(minimo) if minimo is not None else 0.0,
+                        'max': float(maximo) if maximo is not None else 40.0
+                    }
             
             return jsonify({
                 'status': 'sucesso',
                 'datalogger': nome,
                 'config': {
+                    'nome': nome,
+                    'localizacao_nome': localizacao_nome,
+                    'localizacao_tipo': localizacao_tipo,
                     'intervalo_leitura': intervalo_leitura,
-                    'sensores': sensores_config
+                    'sensores': sensores_config,
+                    'limites': limites
                 }
             }), 200
             
@@ -2999,7 +3079,7 @@ def receber_dados_equipamento():
         dados = data.get('dados', [])
         
         # Validar identificação do equipamento
-        mac_address = identificacao.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(data, nested_key='identificacao')
         tipo = identificacao.get('tipo', 'datalogger')
         
         if not mac_address:
@@ -3028,7 +3108,7 @@ def receber_dados_equipamento():
                        dl.id as datalogger_id, d.online
                 FROM dispositivos d
                 LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id AND d.tipo = 'datalogger'
-                WHERE d.mac_address = %s
+                WHERE UPPER(TRIM(d.mac_address)) = %s
             """, (mac_address,))
             
             equipamento_existente = cursor.fetchone()
@@ -3310,7 +3390,6 @@ def receber_dados_equipamento():
             
     except Exception as e:
         print(f"❌ Erro ao processar dados do equipamento: {e}")
-        import traceback
         traceback.print_exc()
         
         if conn:
@@ -3327,7 +3406,6 @@ def receber_dados_equipamento():
 
 def validar_mac_address(mac):
     """Valida o formato do MAC address"""
-    import re
     pattern = r'^([0-9A-Fa-f]{2}[:]){5}([0-9A-Fa-f]{2})$'
     return re.match(pattern, mac) is not None
 
@@ -3417,7 +3495,6 @@ def receber_dados_simples():
             try:
                 raw_data = request.get_data(as_text=True)
                 print(f"Dados brutos: {raw_data[:200]}...")
-                import json
                 data = json.loads(raw_data)
                 print("✅ JSON parseado com sucesso")
             except json.JSONDecodeError as je:
@@ -3436,7 +3513,9 @@ def receber_dados_simples():
                 'mensagem': 'Campo "mac" é obrigatório'
             }), 400
         
-        mac_address = data['mac'].strip().upper()
+        mac_address = extrair_mac(data)
+        if not mac_address:
+            return jsonify({'status': 'erro', 'mensagem': 'Campo "mac" ou "mac_address" é obrigatório'}), 400
         timestamp = data.get('timestamp', datetime.now().isoformat())
         
         # Processar sensores
@@ -3461,7 +3540,7 @@ def receber_dados_simples():
                            dl.id as datalogger_id, d.online
                     FROM dispositivos d
                     LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id AND d.tipo = 'datalogger'
-                    WHERE d.mac_address = %s
+                    WHERE UPPER(TRIM(d.mac_address)) = %s
                 """, (mac_address,))
                 
                 dispositivo = cursor.fetchone()
@@ -3639,7 +3718,6 @@ def receber_dados_simples():
                 
         except Exception as e:
             print(f"❌ Erro no processamento: {e}")
-            import traceback
             traceback.print_exc()
             conn.rollback()
             return jsonify({
@@ -3652,7 +3730,6 @@ def receber_dados_simples():
                 
     except Exception as e:
         print(f"❌ Erro geral: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({
             'status': 'erro',
@@ -3708,7 +3785,6 @@ def autocadastro_equipamento():
         else:
             try:
                 raw_data = request.get_data(as_text=True)
-                import json
                 data = json.loads(raw_data)
             except json.JSONDecodeError:
                 return jsonify({
@@ -3729,14 +3805,12 @@ def autocadastro_equipamento():
         
         identificacao = data['identificacao']
         
-        # Validar identificação
-        if 'mac' not in identificacao:
+        mac_address = extrair_mac(data, nested_key='identificacao')
+        if not mac_address:
             return jsonify({
                 'status': 'erro',
-                'mensagem': 'Campo "mac" é obrigatório na identificação'
+                'mensagem': 'Campo "mac" ou "mac_address" é obrigatório na identificação'
             }), 400
-        
-        mac_address = identificacao['mac'].strip().upper()
         nome = identificacao.get('nome', f'ESP32 {mac_address[-6:]}')
         tipo = identificacao.get('tipo', 'datalogger')
         modelo = identificacao.get('modelo', 'ESP32 DevKit')
@@ -3772,7 +3846,7 @@ def autocadastro_equipamento():
                     FROM dispositivos d
                     LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id AND d.tipo = 'datalogger'
                     LEFT JOIN alimentadores a ON d.id = a.dispositivo_id AND d.tipo = 'alimentador'
-                    WHERE d.mac_address = %s
+                    WHERE UPPER(TRIM(d.mac_address)) = %s
                 """, (mac_address,))
                 
                 dispositivo_existente = cursor.fetchone()
@@ -4131,7 +4205,6 @@ def autocadastro_equipamento():
                 
         except Exception as e:
             print(f"❌ Erro no autocadastro: {e}")
-            import traceback
             traceback.print_exc()
             conn.rollback()
             return jsonify({
@@ -4144,7 +4217,6 @@ def autocadastro_equipamento():
                 
     except Exception as e:
         print(f"❌ Erro geral no autocadastro: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({
             'status': 'erro',
@@ -4273,7 +4345,6 @@ def verificar_limites_temperatura_simples(cursor, localizacao_id, sensor_posicao
 
 # Adicione após as importações e antes das rotas
 
-from functools import wraps
 
 # Decorator para verificar permissões
 def require_permission(permission_level='usuario'):
@@ -4327,19 +4398,21 @@ def obter_comando_equipamento():
     if 'usuario_id' not in session:
         return jsonify({'error': 'Não autenticado'}), 401
     
-    mac_address = request.args.get('mac_address', '').strip().upper()
+    mac_address = extrair_mac(request.args)
+    if not mac_address:
+        return jsonify({'error': 'mac_address é obrigatório'}), 400
     
     conn = db.get_connection()
     if not conn:
         return jsonify({'error': 'Erro de conexão'}), 500
     
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+        with conn.cursor(row_factory=dict_row) as cursor:
             # Buscar comandos pendentes para este equipamento
             cursor.execute("""
                 SELECT comando, parametros, criado_em
                 FROM comandos_pendentes
-                WHERE mac_address = %s AND executado = false
+                WHERE UPPER(TRIM(mac_address)) = %s AND executado = false
                 ORDER BY criado_em ASC
                 LIMIT 1
             """, (mac_address,))
@@ -4351,7 +4424,7 @@ def obter_comando_equipamento():
                 cursor.execute("""
                     UPDATE comandos_pendentes 
                     SET executado = true, executado_em = NOW()
-                    WHERE mac_address = %s AND comando = %s
+                    WHERE UPPER(TRIM(mac_address)) = %s AND comando = %s
                 """, (mac_address, comando['comando']))
                 
                 conn.commit()
@@ -4376,7 +4449,7 @@ def enviar_comando_equipamento():
     """Envia um comando para um equipamento específico"""
     data = request.get_json()
     
-    mac_address = data.get('mac_address', '').strip().upper()
+    mac_address = extrair_mac(data)
     comando = data.get('comando')
     parametros = data.get('parametros', {})
     
@@ -4396,14 +4469,15 @@ def enviar_comando_equipamento():
             
             conn.commit()
             
-            # Registrar log
-            db.registrar_log(
-                session['usuario_id'],
-                'ENVIAR_COMANDO',
-                f'Comando {comando} enviado para {mac_address}',
-                request.remote_addr,
-                request.user_agent.string
-            )
+            # Registrar log (se método existir no Database)
+            if hasattr(db, 'registrar_log'):
+                db.registrar_log(
+                    session['usuario_id'],
+                    'ENVIAR_COMANDO',
+                    f'Comando {comando} enviado para {mac_address}',
+                    request.remote_addr,
+                    request.user_agent.string
+                )
             
             return jsonify({'success': True, 'mensagem': 'Comando enviado com sucesso'})
             
@@ -4447,11 +4521,10 @@ def autocadastro_datalogger():
         
         identificacao = data['identificacao']
         
-        if 'mac' not in identificacao:
-            print("❌ Campo 'mac' não encontrado")
-            return jsonify({'error': 'Campo mac é obrigatório'}), 400
-        
-        mac_address = identificacao['mac'].strip().upper()
+        mac_address = extrair_mac(data, nested_key='identificacao')
+        if not mac_address:
+            print("❌ Campo 'mac' ou 'mac_address' não encontrado")
+            return jsonify({'error': 'Campo mac ou mac_address é obrigatório'}), 400
         print(f"🔑 MAC Address: {mac_address}")
         
         conn = db.get_connection()
@@ -4464,7 +4537,7 @@ def autocadastro_datalogger():
             cursor.execute("""
                 SELECT d.id, d.nome, d.localizacao_id 
                 FROM dispositivos d
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
+                WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'datalogger'
             """, (mac_address,))
             
             existente = cursor.fetchone()
@@ -4595,7 +4668,6 @@ def autocadastro_datalogger():
             
     except Exception as e:
         print(f"❌ Erro no autocadastro: {e}")
-        import traceback
         traceback.print_exc()
         if conn:
             conn.rollback()
@@ -4604,91 +4676,6 @@ def autocadastro_datalogger():
         if conn:
             conn.close()
 
-
-
-
-@app.route('/api/datalogger/config', methods=['GET'])
-def get_config_datalogger():
-    """Retorna configurações do datalogger"""
-    mac_address = request.args.get('mac_address', '').strip().upper()
-    
-    if not mac_address:
-        return jsonify({'error': 'mac_address é obrigatório'}), 400
-    
-    conn = db.get_connection()
-    if not conn:
-        return jsonify({'error': 'Erro de conexão'}), 500
-    
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT d.id, d.localizacao_id, dl.intervalo_leitura
-                FROM dispositivos d
-                JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
-            """, (mac_address,))
-            
-            resultado = cursor.fetchone()
-            
-            if not resultado:
-                return jsonify({'error': 'Datalogger não encontrado'}), 404
-            
-            dispositivo_id, localizacao_id, intervalo = resultado
-            
-            # Buscar limites
-            cursor.execute("""
-                SELECT tipo_sensor, maximo, minimo
-                FROM limites_temperatura
-                WHERE localizacao_id = %s
-            """, (localizacao_id,))
-            
-            limites = cursor.fetchall()
-            
-            limites_dict = {}
-            for limite in limites:
-                limites_dict[limite[0]] = {
-                    'max': float(limite[1]),
-                    'min': float(limite[2])
-                }
-            
-            return jsonify({
-                'status': 'sucesso',
-                'config': {
-                    'intervalo_leitura': intervalo,
-                    'limites': limites_dict
-                }
-            }), 200
-            
-    except Exception as e:
-        print(f"❌ Erro: {e}")
-        return jsonify({'error': str(e)}), 500
-    finally:
-        conn.close()
-# ============================================
-# FUNÇÕES AUXILIARES
-# ============================================
-
-def criar_localizacao(cursor, localizacao_info):
-    """Cria ou obtém localização"""
-    nome = localizacao_info.get('nome', 'Localização Padrão')
-    
-    cursor.execute("SELECT id FROM localizacoes WHERE nome = %s", (nome,))
-    existente = cursor.fetchone()
-    
-    if existente:
-        return existente['id']
-    
-    cursor.execute("""
-        INSERT INTO localizacoes (nome, tipo, descricao)
-        VALUES (%s, %s, %s)
-        RETURNING id
-    """, (
-        nome,
-        localizacao_info.get('tipo', 'estufa'),
-        localizacao_info.get('descricao', '')
-    ))
-    
-    return cursor.fetchone()['id']
 
 # ====================
 # ROTAS DE LOCALIZAÇÕES - COM EDIÇÃO E EXCLUSÃO
@@ -4860,81 +4847,6 @@ def excluir_localizacao(localizacao_id):
     return redirect(url_for('localizacoes'))
 
 
-
-def criar_limites_temperatura(cursor, localizacao_id):
-    """Cria limites padrão de temperatura"""
-    limites_padrao = [
-        ('agua', 30.0, 20.0),
-        ('estufa', 35.0, 25.0),
-        ('externa', 40.0, 15.0),
-        ('solo', 30.0, 18.0),
-        ('ar', 28.0, 22.0)
-    ]
-    
-    for tipo, maximo, minimo in limites_padrao:
-        cursor.execute("""
-            INSERT INTO limites_temperatura (localizacao_id, tipo_sensor, maximo, minimo)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (localizacao_id, tipo_sensor) DO NOTHING
-        """, (localizacao_id, tipo, maximo, minimo))
-
-def buscar_config_datalogger(cursor, dispositivo_id):
-    """Busca configurações completas do datalogger"""
-    config = {
-        'intervalo_leitura': 60,
-        'limites': {},
-        'ventilador': {
-            'manual': False,
-            'estado': False
-        }
-    }
-    
-    # Buscar limites
-    cursor.execute("""
-        SELECT lt.tipo_sensor, lt.maximo, lt.minimo
-        FROM limites_temperatura lt
-        JOIN dispositivos d ON d.localizacao_id = lt.localizacao_id
-        WHERE d.id = %s
-    """, (dispositivo_id,))
-    
-    for limite in cursor.fetchall():
-        config['limites'][limite['tipo_sensor']] = {
-            'max': float(limite['maximo']),
-            'min': float(limite['minimo'])
-        }
-    
-    return config
-
-def processar_leitura_sensor(cursor, datalogger_id, dado):
-    """Processa uma leitura de sensor"""
-    sensor_endereco = dado.get('sensor_endereco', '')
-    valor = dado.get('valor')
-    timestamp_str = dado.get('timestamp')
-    
-    if not sensor_endereco or valor is None:
-        return
-    
-    cursor.execute("""
-        SELECT id FROM sensores 
-        WHERE endereco = %s AND datalogger_id = %s
-    """, (sensor_endereco, datalogger_id))
-    
-    sensor = cursor.fetchone()
-    if sensor:
-        timestamp = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00')) if timestamp_str else datetime.now()
-        cursor.execute("""
-            INSERT INTO leituras_sensores (sensor_id, valor, timestamp)
-            VALUES (%s, %s, %s)
-        """, (sensor['id'], float(valor), timestamp))
-
-
-
-
-
-
-
-
-
 # ============================================
 # ROTAS DA API PARA ALIMENTADOR
 # ============================================
@@ -4951,7 +4863,7 @@ def atualizar_status_equipamento():
             return jsonify({'error': 'Content-Type deve ser application/json'}), 400
 
         data = request.get_json()
-        mac_address = data.get('mac', '').strip().upper()
+        mac_address = extrair_mac(data)
 
         if not mac_address:
             return jsonify({'error': 'MAC address é obrigatório'}), 400
@@ -4970,7 +4882,7 @@ def atualizar_status_equipamento():
                     SELECT d.id, a.id as alimentador_id, a.capacidade_racao, d.online
                     FROM dispositivos d
                     JOIN alimentadores a ON d.id = a.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'alimentador'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
                 """, (mac_address,))
 
                 resultado = cursor.fetchone()
@@ -5094,7 +5006,7 @@ def obter_config_equipamento():
     Parâmetros: mac_address
     """
     try:
-        mac_address = request.args.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(request.args)
         
         if not mac_address:
             return jsonify({'error': 'mac_address é obrigatório'}), 400
@@ -5104,7 +5016,7 @@ def obter_config_equipamento():
             return jsonify({'error': 'Erro de conexão com o banco'}), 500
         
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            with conn.cursor(row_factory=dict_row) as cursor:
                 # Buscar dispositivo e alimentador
                 cursor.execute("""
                     SELECT d.id, d.nome, d.modelo, d.versao_firmware,
@@ -5112,7 +5024,7 @@ def obter_config_equipamento():
                            a.nivel_racao_atual
                     FROM dispositivos d
                     JOIN alimentadores a ON d.id = a.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'alimentador'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
                 """, (mac_address,))
                 
                 dispositivo = cursor.fetchone()
@@ -5143,7 +5055,7 @@ def obter_config_equipamento():
                 cursor.execute("""
                     SELECT comando, parametros, id
                     FROM comandos_pendentes
-                    WHERE mac_address = %s AND executado = false
+                    WHERE UPPER(TRIM(mac_address)) = %s AND executado = false
                     ORDER BY criado_em ASC
                 """, (mac_address,))
                 
@@ -5231,7 +5143,7 @@ def enviar_comando_alimentador():
             return jsonify({'error': 'Content-Type deve ser application/json'}), 400
         
         data = request.get_json()
-        mac_address = data.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(data)
         comando = data.get('comando', '').lower()
         parametros = data.get('parametros', {})
         
@@ -5243,13 +5155,13 @@ def enviar_comando_alimentador():
             return jsonify({'error': 'Erro de conexão com o banco'}), 500
         
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            with conn.cursor(row_factory=dict_row) as cursor:
                 # Verificar se o dispositivo existe
                 cursor.execute("""
                     SELECT d.id, a.id as alimentador_id
                     FROM dispositivos d
                     JOIN alimentadores a ON d.id = a.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'alimentador'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
                 """, (mac_address,))
                 
                 dispositivo = cursor.fetchone()
@@ -5475,7 +5387,7 @@ def obter_comandos_pendentes():
     Parâmetros: mac_address
     """
     try:
-        mac_address = request.args.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(request.args)
         
         if not mac_address:
             return jsonify({'error': 'mac_address é obrigatório'}), 400
@@ -5507,7 +5419,7 @@ def obter_comandos_pendentes():
                 cursor.execute("""
                     SELECT id, comando, parametros, criado_em
                     FROM comandos_pendentes
-                    WHERE mac_address = %s AND executado = false
+                    WHERE UPPER(TRIM(mac_address)) = %s AND executado = false
                     ORDER BY criado_em ASC
                     LIMIT 10
                 """, (mac_address,))
@@ -5521,7 +5433,6 @@ def obter_comandos_pendentes():
                     parametros = {}
                     if cmd[2]:
                         try:
-                            import json
                             if isinstance(cmd[2], str):
                                 parametros = json.loads(cmd[2])
                             else:
@@ -5554,7 +5465,6 @@ def obter_comandos_pendentes():
                 
         except Exception as e:
             print(f"❌ Erro ao buscar comandos: {e}")
-            import traceback
             traceback.print_exc()
             return jsonify({'error': str(e)}), 500
         finally:
@@ -5562,126 +5472,9 @@ def obter_comandos_pendentes():
             
     except Exception as e:
         print(f"❌ Erro geral: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
-
-
-# Adicione esta função no seu app.py (antes do if __name__)
-def criar_tabelas_se_necessario():
-    """Cria todas as tabelas necessárias se não existirem"""
-    conn = db.get_connection()
-    if not conn:
-        print("❌ Erro de conexão ao criar tabelas")
-        return
-    
-    try:
-        with conn.cursor() as cursor:
-            # Tabela comandos_pendentes
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS comandos_pendentes (
-                    id SERIAL PRIMARY KEY,
-                    mac_address VARCHAR(17) NOT NULL,
-                    comando VARCHAR(50) NOT NULL,
-                    parametros JSONB DEFAULT '{}',
-                    executado BOOLEAN DEFAULT FALSE,
-                    criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    executado_em TIMESTAMP,
-                    criado_por INTEGER
-                )
-            """)
-            
-            # Índices
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_comandos_pendentes_mac ON comandos_pendentes(mac_address)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_comandos_pendentes_executado ON comandos_pendentes(executado)")
-            
-            # Tabela historico_status
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS historico_status (
-                    id SERIAL PRIMARY KEY,
-                    dispositivo_id INTEGER NOT NULL,
-                    nivel_racao DECIMAL(10,2),
-                    motor_ligado BOOLEAN DEFAULT FALSE,
-                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_historico_status_dispositivo ON historico_status(dispositivo_id)")
-            
-            # Tabela logs_sistema
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS logs_sistema (
-                    id SERIAL PRIMARY KEY,
-                    acao VARCHAR(100) NOT NULL,
-                    descricao TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            
-            conn.commit()
-            print("✅ Tabelas verificadas/criadas com sucesso!")
-            
-    except Exception as e:
-        print(f"❌ Erro ao criar tabelas: {e}")
-        conn.rollback()
-    finally:
-        conn.close()
-
-# ============================================
-# SISTEMA DE HEARTBEAT E DETECÇÃO DE OFFLINE
-# ============================================
-
-# Função para ser chamada periodicamente (usando APScheduler)
-from apscheduler.schedulers.background import BackgroundScheduler
-
-def verificar_equipamentos_offline_auto():
-    """Versão automática que verifica equipamentos offline"""
-    try:
-        timeout_minutos = 2  # 2 minutos sem heartbeat = offline
-        
-        conn = db.get_connection()
-        if not conn:
-            return
-        
-        try:
-            with conn.cursor() as cursor:
-                # Buscar equipamentos que deveriam estar online mas não respondem
-                cursor.execute("""
-                    UPDATE dispositivos 
-                    SET online = false
-                    WHERE online = true 
-                      AND ultima_comunicacao < NOW() - INTERVAL '%s minutes'
-                    RETURNING id, mac_address, nome, tipo
-                """, (timeout_minutos,))
-                
-                equipamentos_offline = cursor.fetchall()
-                
-                if equipamentos_offline:
-                    print(f"🔴 {len(equipamentos_offline)} equipamento(s) ficaram offline:")
-                    for eq in equipamentos_offline:
-                        print(f"   - {eq[2]} ({eq[3]}) - MAC: {eq[1]}")
-                    
-                    conn.commit()
-                
-        except Exception as e:
-            print(f"❌ Erro no verificador automático: {e}")
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"❌ Erro geral no verificador: {e}")
-
-def iniciar_verificador_offline():
-    """Inicia o scheduler para verificar equipamentos offline"""
-    try:
-        from apscheduler.schedulers.background import BackgroundScheduler
-        scheduler = BackgroundScheduler()
-        scheduler.add_job(func=verificar_equipamentos_offline_auto, trigger="interval", seconds=60)
-        scheduler.start()
-        print("✅ Verificador de equipamentos offline iniciado (a cada 60 segundos)")
-    except ImportError:
-        print("⚠️ APScheduler não instalado. Instale com: pip install apscheduler")
-    except Exception as e:
-        print(f"⚠️ Erro ao iniciar verificador: {e}")
 
 # Adicione esta função para criar as tabelas
 def criar_tabelas_se_necessario():
@@ -5760,13 +5553,13 @@ def obter_historico_alimentador():
             return jsonify({'error': 'Erro de conexão com o banco'}), 500
         
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            with conn.cursor(row_factory=dict_row) as cursor:
                 # Buscar alimentador
                 cursor.execute("""
                     SELECT a.id
                     FROM dispositivos d
                     JOIN alimentadores a ON d.id = a.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'alimentador'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
                 """, (mac_address,))
                 
                 alimentador = cursor.fetchone()
@@ -5780,7 +5573,7 @@ def obter_historico_alimentador():
                            timestamp, modo, created_at
                     FROM historico_alimentacao
                     WHERE alimentador_id = %s
-                      AND timestamp >= CURRENT_DATE - INTERVAL '%s days'
+                      AND timestamp >= CURRENT_DATE - (%s * INTERVAL '1 day')
                     ORDER BY timestamp DESC
                     LIMIT 1000
                 """, (alimentador['id'], dias))
@@ -5797,7 +5590,7 @@ def obter_historico_alimentador():
                         MAX(timestamp) as ultima
                     FROM historico_alimentacao
                     WHERE alimentador_id = %s
-                      AND timestamp >= CURRENT_DATE - INTERVAL '%s days'
+                      AND timestamp >= CURRENT_DATE - (%s * INTERVAL '1 day')
                 """, (alimentador['id'], dias))
                 
                 estatisticas = cursor.fetchone()
@@ -5859,7 +5652,7 @@ def registrar_calibracao():
             return jsonify({'error': 'Content-Type deve ser application/json'}), 400
         
         data = request.get_json()
-        mac_address = data.get('mac_address', '').strip().upper()
+        mac_address = extrair_mac(data)
         
         if not mac_address:
             return jsonify({'error': 'MAC address é obrigatório'}), 400
@@ -5875,7 +5668,7 @@ def registrar_calibracao():
                     SELECT a.id
                     FROM dispositivos d
                     JOIN alimentadores a ON d.id = a.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'alimentador'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
                 """, (mac_address,))
                 
                 resultado = cursor.fetchone()
@@ -5945,10 +5738,6 @@ def registrar_calibracao():
         return jsonify({'error': str(e)}), 500
 
 
-
-
-
-
 # ============================================
 # SISTEMA DE HEARTBEAT E DETECÇÃO DE OFFLINE
 # ============================================
@@ -5984,7 +5773,7 @@ def heartbeat_equipamento():
             # Verificar se o dispositivo existe
             cursor.execute("""
                 SELECT id, tipo FROM dispositivos 
-                WHERE mac_address = %s
+                WHERE UPPER(TRIM(mac_address)) = %s
             """, (mac_address,))
             
             dispositivo = cursor.fetchone()
@@ -6017,7 +5806,6 @@ def heartbeat_equipamento():
             
     except Exception as e:
         print(f"❌ Erro no heartbeat: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
     finally:
@@ -6035,8 +5823,7 @@ def obter_status_equipamento_id(equipamento_id):
         
         with conn.cursor() as cursor:
             cursor.execute("""
-                SELECT d.id, d.nome, d.tipo, d.online, d.ultima_comunicacao,
-                       EXTRACT(EPOCH FROM (NOW() - d.ultima_comunicacao)) as segundos_desde_ultima
+                SELECT d.id, d.nome, d.tipo, d.online, d.ultima_comunicacao
                 FROM dispositivos d
                 WHERE d.id = %s
             """, (equipamento_id,))
@@ -6046,18 +5833,19 @@ def obter_status_equipamento_id(equipamento_id):
             if not row:
                 return jsonify({'error': 'Equipamento não encontrado'}), 404
             
-            segundos_offline = row[5] if row[5] else None
+            ultima_com = row[4]
+            if ultima_com:
+                agora = datetime.now(ultima_com.tzinfo) if getattr(ultima_com, 'tzinfo', None) else datetime.now()
+                segundos_offline = max(0, (agora - ultima_com).total_seconds())
+            else:
+                segundos_offline = None
             
-            # Se passou mais de 2 minutos sem comunicação, considerar offline
-            if segundos_offline and segundos_offline > 120:
-                # Atualizar para offline
+            online = calcular_status_online(ultima_com)
+            if not online and row[3]:
                 cursor.execute("""
                     UPDATE dispositivos SET online = false WHERE id = %s
                 """, (equipamento_id,))
                 conn.commit()
-                online = False
-            else:
-                online = row[3]
             
             return jsonify({
                 'status': 'sucesso',
@@ -6094,13 +5882,14 @@ def verificar_equipamentos_offline():
         try:
             with conn.cursor() as cursor:
                 # Buscar equipamentos que deveriam estar online mas não respondem
+                limite_online = limite_tempo_online(timeout_minutos)
                 cursor.execute("""
                     UPDATE dispositivos 
                     SET online = false
                     WHERE online = true 
-                      AND ultima_comunicacao < NOW() - INTERVAL '%s minutes'
+                      AND (ultima_comunicacao IS NULL OR ultima_comunicacao < %s)
                     RETURNING id, mac_address, nome
-                """, (timeout_minutos,))
+                """, (limite_online,))
                 
                 equipamentos_offline = cursor.fetchall()
                 
@@ -6157,7 +5946,6 @@ def verificar_equipamentos_offline():
 # Função para ser chamada periodicamente (usando APScheduler)
 # Instale: pip install apscheduler
 
-from apscheduler.schedulers.background import BackgroundScheduler
 def verificar_equipamentos_offline_auto():
     """Versão automática que verifica equipamentos offline"""
     try:
@@ -6170,13 +5958,14 @@ def verificar_equipamentos_offline_auto():
         try:
             with conn.cursor() as cursor:
                 # Buscar equipamentos que deveriam estar online mas não respondem
+                limite_online = limite_tempo_online(timeout_minutos)
                 cursor.execute("""
                     UPDATE dispositivos 
                     SET online = false
                     WHERE online = true 
-                      AND ultima_comunicacao < NOW() - INTERVAL '%s minutes'
+                      AND (ultima_comunicacao IS NULL OR ultima_comunicacao < %s)
                     RETURNING id, mac_address, nome, tipo
-                """, (timeout_minutos,))
+                """, (limite_online,))
                 
                 equipamentos_offline = cursor.fetchall()
                 
@@ -6220,12 +6009,11 @@ def obter_status_equipamento(mac_address):
             return jsonify({'error': 'Erro de conexão'}), 500
         
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            with conn.cursor(row_factory=dict_row) as cursor:
                 cursor.execute("""
-                    SELECT d.id, d.nome, d.tipo, d.online, d.ultima_comunicacao,
-                           EXTRACT(EPOCH FROM (NOW() - d.ultima_comunicacao)) as segundos_desde_ultima_comunicacao
+                    SELECT d.id, d.nome, d.tipo, d.online, d.ultima_comunicacao
                     FROM dispositivos d
-                    WHERE d.mac_address = %s
+                    WHERE UPPER(TRIM(d.mac_address)) = %s
                 """, (mac_address,))
                 
                 dispositivo = cursor.fetchone()
@@ -6233,8 +6021,18 @@ def obter_status_equipamento(mac_address):
                 if not dispositivo:
                     return jsonify({'error': 'Equipamento não encontrado'}), 404
                 
-                # Calcular status
-                segundos_offline = dispositivo['segundos_desde_ultima_comunicacao'] if dispositivo['segundos_desde_ultima_comunicacao'] else None
+                # Calcular status real baseado na última comunicação (mesmo fuso de datetime.now())
+                ultima_com = dispositivo['ultima_comunicacao']
+                if ultima_com:
+                    agora = datetime.now(ultima_com.tzinfo) if getattr(ultima_com, 'tzinfo', None) else datetime.now()
+                    segundos_offline = max(0, (agora - ultima_com).total_seconds())
+                else:
+                    segundos_offline = None
+                
+                online_real = calcular_status_online(ultima_com)
+                if not online_real and dispositivo['online']:
+                    cursor.execute("UPDATE dispositivos SET online = false WHERE id = %s", (dispositivo['id'],))
+                    conn.commit()
                 
                 return jsonify({
                     'status': 'sucesso',
@@ -6242,9 +6040,9 @@ def obter_status_equipamento(mac_address):
                         'id': dispositivo['id'],
                         'nome': dispositivo['nome'],
                         'tipo': dispositivo['tipo'],
-                        'online': dispositivo['online'],
+                        'online': online_real,
                         'ultima_comunicacao': dispositivo['ultima_comunicacao'].isoformat() if dispositivo['ultima_comunicacao'] else None,
-                        'segundos_offline': int(segundos_offline) if segundos_offline else 0
+                        'segundos_offline': int(segundos_offline) if segundos_offline is not None else 0
                     }
                 }), 200
                 
@@ -6326,7 +6124,7 @@ def configuracoes():
                     'id': row[0],
                     'nome': row[1],
                     'mac_address': row[2],
-                    'online': row[3],
+                    'online': calcular_status_online(row[4]),
                     'ultima_comunicacao': row[4],
                     'localizacao_nome': row[5],
                     'capacidade_racao': float(row[6]) if row[6] else 0,
@@ -6342,7 +6140,6 @@ def configuracoes():
                 # Calcular porcoes_por_dia baseado no intervalo
                 if alm['intervalo_alimentacao'] and alm['horario_inicio'] and alm['horario_fim']:
                     try:
-                        from datetime import datetime
                         inicio = datetime.strptime(alm['horario_inicio'], '%H:%M')
                         fim = datetime.strptime(alm['horario_fim'], '%H:%M')
                         minutos_total = (fim - inicio).seconds // 60
@@ -6405,7 +6202,7 @@ def configuracoes():
                     'id': row[0],
                     'nome': row[1],
                     'mac_address': row[2],
-                    'online': row[3],
+                    'online': calcular_status_online(row[4]),
                     'ultima_comunicacao': row[4],
                     'descricao': row[5],
                     'modelo': row[6],
@@ -6471,11 +6268,9 @@ def configuracoes():
                              
     except Exception as e:
         print(f"❌ Erro na rota configuracoes: {e}")
-        import traceback
         traceback.print_exc()
         flash(f'Erro ao carregar configurações: {str(e)}', 'danger')
         return render_template('configuracoes.html', alimentadores=[], dataloggers=[])
-
 
 
 @app.route('/configuracoes/alimentador/<int:equipamento_id>')
@@ -6518,7 +6313,8 @@ def configuracoes_alimentador(equipamento_id):
                     cal.id, 
                     COALESCE(cal.constante_a, 0.105) as constante_a,
                     COALESCE(cal.constante_b, 0.0) as constante_b,
-                    COALESCE(cal.tempo_acionamento, 1050) as tempo_acionamento
+                    COALESCE(cal.tempo_acionamento, 1050) as tempo_acionamento,
+                    d.ultima_comunicacao
                 FROM dispositivos d
                 JOIN localizacoes l ON d.localizacao_id = l.id
                 JOIN alimentadores a ON d.id = a.dispositivo_id
@@ -6539,7 +6335,8 @@ def configuracoes_alimentador(equipamento_id):
                 'nome': resultado[1],
                 'mac_address': resultado[2],
                 'modelo': resultado[3],
-                'online': resultado[4],
+                'online': calcular_status_online(resultado[22]),
+                'ultima_comunicacao': resultado[22],
                 'localizacao_id': resultado[5],
                 'localizacao_nome': resultado[6],
                 'alimentador_id': resultado[7],
@@ -6562,7 +6359,6 @@ def configuracoes_alimentador(equipamento_id):
             # Calcular porcoes_por_dia baseado no intervalo
             if alimentador['intervalo_alimentacao'] and alimentador['horario_inicio'] and alimentador['horario_fim']:
                 try:
-                    from datetime import datetime
                     inicio = datetime.strptime(alimentador['horario_inicio'], '%H:%M')
                     fim = datetime.strptime(alimentador['horario_fim'], '%H:%M')
                     minutos_total = (fim - inicio).seconds // 60
@@ -6618,7 +6414,6 @@ def configuracoes_alimentador(equipamento_id):
             
     except Exception as e:
         print(f"❌ Erro ao buscar configurações: {e}")
-        import traceback
         traceback.print_exc()
         flash('Erro ao carregar configurações', 'danger')
         return redirect(url_for('configuracoes'))
@@ -6630,10 +6425,6 @@ def configuracoes_alimentador(equipamento_id):
                          historico_calibracao=historico_calibracao,
                          ultimas_alimentacoes=ultimas_alimentacoes,
                          usuario=session)
-
-
-
-
 
 
 @app.route('/api/configuracoes/alimentador/<int:alimentador_id>', methods=['PUT'])
@@ -6691,7 +6482,6 @@ def atualizar_config_alimentador(alimentador_id):
                 # Calcular intervalo_alimentacao
                 intervalo_alimentacao = 3600
                 if horario_inicio and horario_fim:
-                    from datetime import datetime
                     try:
                         inicio = datetime.strptime(horario_inicio, '%H:%M')
                         fim = datetime.strptime(horario_fim, '%H:%M')
@@ -6823,7 +6613,6 @@ def atualizar_config_alimentador(alimentador_id):
             
     except Exception as e:
         print(f"❌ Erro ao atualizar configurações: {e}")
-        import traceback
         traceback.print_exc()
         if conn:
             conn.rollback()
@@ -6831,8 +6620,6 @@ def atualizar_config_alimentador(alimentador_id):
     finally:
         if conn:
             conn.close()
-
-
 
 
 @app.route('/api/configuracoes/alimentador/<int:alimentador_id>/acionar', methods=['POST'])
@@ -6919,7 +6706,6 @@ def acionar_alimentador(alimentador_id):
             
     except Exception as e:
         print(f"❌ Erro ao acionar alimentador: {e}")
-        import traceback
         traceback.print_exc()
         if conn:
             conn.rollback()
@@ -6927,205 +6713,11 @@ def acionar_alimentador(alimentador_id):
     finally:
         if conn:
             conn.close()
-
 
 
 # ============================================
 # ROTAS ATUALIZADAS PARA DATALOGGER ESP32
 # ============================================
-
-@app.route('/api/datalogger/autocadastro', methods=['POST'])
-def autocadastro_datalogger_esp32():
-    """
-    Autocadastro de datalogger ESP32
-    Formato esperado:
-    {
-        "identificacao": {
-            "mac": "AA:BB:CC:DD:EE:FF",
-            "nome": "Datalogger ABC123",
-            "tipo": "datalogger",
-            "modelo": "ESP32",
-            "versao_firmware": "1.0.0",
-            "localizacao": {
-                "nome": "Estufa Principal",
-                "tipo": "estufa"
-            },
-            "sensores": [
-                {"nome": "Sensor Água", "tipo": "temperatura", "posicao": "agua", "unidade": "°C", "endereco": "DS18B20_agua"},
-                {"nome": "Sensor Estufa", "tipo": "temperatura", "posicao": "estufa", "unidade": "°C", "endereco": "DS18B20_estufa"},
-                {"nome": "Sensor Externa", "tipo": "temperatura", "posicao": "externa", "unidade": "°C", "endereco": "DS18B20_externa"}
-            ]
-        }
-    }
-    """
-    print("\n" + "="*60)
-    print("🌡️ AUTOCADASTRO DATALOGGER ESP32")
-    print("="*60)
-    
-    try:
-        if not request.is_json:
-            return jsonify({'error': 'Content-Type deve ser application/json'}), 400
-        
-        data = request.get_json()
-        
-        if 'identificacao' not in data:
-            return jsonify({'error': 'Campo "identificacao" é obrigatório'}), 400
-        
-        identificacao = data['identificacao']
-        mac_address = identificacao.get('mac', '').strip().upper()
-        
-        if not mac_address:
-            return jsonify({'error': 'MAC address é obrigatório'}), 400
-        
-        conn = db.get_connection()
-        if not conn:
-            return jsonify({'error': 'Erro de conexão'}), 500
-        
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            # Verificar se datalogger já existe
-            cursor.execute("""
-                SELECT d.id, d.nome, dl.id as datalogger_id
-                FROM dispositivos d
-                JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
-            """, (mac_address,))
-            
-            existente = cursor.fetchone()
-            
-            if existente:
-                print(f"✅ Datalogger já existe: {existente['nome']}")
-                # Atualizar online status
-                cursor.execute("""
-                    UPDATE dispositivos 
-                    SET online = true, ultima_comunicacao = %s
-                    WHERE id = %s
-                """, (datetime.now(), existente['id']))
-                conn.commit()
-                
-                # Buscar configurações
-                config = buscar_config_datalogger_simples(cursor, existente['id'])
-                
-                return jsonify({
-                    'status': 'sucesso',
-                    'mensagem': 'Datalogger já cadastrado',
-                    'datalogger_id': existente['id'],
-                    'config': config
-                }), 200
-            
-            # Criar novo datalogger
-            print(f"🆕 Criando novo datalogger: {mac_address}")
-            
-            # Criar localização
-            localizacao_info = identificacao.get('localizacao', {})
-            localizacao_nome = localizacao_info.get('nome', f'Local-{mac_address[-8:]}')
-            localizacao_tipo = localizacao_info.get('tipo', 'estufa')
-            
-            # Verificar se localização já existe
-            cursor.execute("SELECT id FROM localizacoes WHERE nome = %s", (localizacao_nome,))
-            localizacao = cursor.fetchone()
-            
-            if localizacao:
-                localizacao_id = localizacao['id']
-            else:
-                cursor.execute("""
-                    INSERT INTO localizacoes (nome, tipo, descricao)
-                    VALUES (%s, %s, %s)
-                    RETURNING id
-                """, (localizacao_nome, localizacao_tipo, f'Localização automática para {mac_address}'))
-                localizacao_id = cursor.fetchone()['id']
-                
-                # Associar ao admin
-                cursor.execute("SELECT id FROM usuarios WHERE tipo = 'admin' LIMIT 1")
-                admin = cursor.fetchone()
-                if admin:
-                    cursor.execute("""
-                        INSERT INTO usuario_localizacao (usuario_id, localizacao_id)
-                        VALUES (%s, %s)
-                        ON CONFLICT DO NOTHING
-                    """, (admin['id'], localizacao_id))
-            
-            # Criar dispositivo
-            nome_equipamento = identificacao.get('nome', f'Datalogger {mac_address[-8:]}')
-            cursor.execute("""
-                INSERT INTO dispositivos (
-                    localizacao_id, nome, descricao, mac_address,
-                    tipo, modelo, versao_firmware, online, ultima_comunicacao
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-            """, (
-                localizacao_id,
-                nome_equipamento,
-                f'Datalogger autocadastrado - MAC: {mac_address}',
-                mac_address,
-                'datalogger',
-                identificacao.get('modelo', 'ESP32'),
-                identificacao.get('versao_firmware', '1.0.0'),
-                True,
-                datetime.now()
-            ))
-            
-            dispositivo_id = cursor.fetchone()['id']
-            
-            # Criar datalogger
-            cursor.execute("""
-                INSERT INTO dataloggers (dispositivo_id, quantidade_sensores, intervalo_leitura)
-                VALUES (%s, %s, %s)
-                RETURNING id
-            """, (dispositivo_id, 3, 60))
-            
-            datalogger_id = cursor.fetchone()['id']
-            
-            # Criar sensores
-            sensores_info = identificacao.get('sensores', [])
-            if not sensores_info:
-                # Sensores padrão
-                sensores_info = [
-                    {'nome': 'Sensor Água', 'tipo': 'temperatura', 'posicao': 'agua', 'unidade': '°C', 'endereco': 'DS18B20_agua'},
-                    {'nome': 'Sensor Estufa', 'tipo': 'temperatura', 'posicao': 'estufa', 'unidade': '°C', 'endereco': 'DS18B20_estufa'},
-                    {'nome': 'Sensor Externa', 'tipo': 'temperatura', 'posicao': 'externa', 'unidade': '°C', 'endereco': 'DS18B20_externa'}
-                ]
-            
-            for sensor in sensores_info:
-                cursor.execute("""
-                    INSERT INTO sensores (datalogger_id, nome, tipo, unidade, posicao, endereco, ativo)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    datalogger_id,
-                    sensor['nome'],
-                    sensor.get('tipo', 'temperatura'),
-                    sensor.get('unidade', '°C'),
-                    sensor['posicao'],
-                    sensor.get('endereco', f"DS18B20_{datalogger_id}_{sensor['posicao']}"),
-                    True
-                ))
-            
-            # Criar limites padrão
-            criar_limites_padrao(cursor, localizacao_id)
-            
-            conn.commit()
-            
-            print(f"✅ Datalogger criado! ID: {dispositivo_id}")
-            
-            # Buscar configurações
-            config = buscar_config_datalogger_simples(cursor, dispositivo_id)
-            
-            return jsonify({
-                'status': 'sucesso',
-                'mensagem': 'Datalogger cadastrado com sucesso',
-                'datalogger_id': dispositivo_id,
-                'config': config
-            }), 201
-            
-    except Exception as e:
-        print(f"❌ Erro: {e}")
-        import traceback
-        traceback.print_exc()
-        if conn:
-            conn.rollback()
-        return jsonify({'error': str(e)}), 500
-    finally:
-        if conn:
-            conn.close()
 
 
 @app.route('/api/datalogger/dados', methods=['POST'])
@@ -7179,7 +6771,7 @@ def receber_dados_datalogger_esp32():
                     SELECT d.id, d.localizacao_id, dl.id as datalogger_id, d.nome
                     FROM dispositivos d
                     JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                    WHERE d.mac_address = %s AND d.tipo = 'datalogger'
+                    WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'datalogger'
                 """, (mac_address,))
                 
                 datalogger = cursor.fetchone()
@@ -7322,7 +6914,6 @@ def receber_dados_datalogger_esp32():
                 
         except Exception as e:
             print(f"❌ Erro no processamento: {e}")
-            import traceback
             traceback.print_exc()
             if conn:
                 conn.rollback()
@@ -7333,321 +6924,10 @@ def receber_dados_datalogger_esp32():
             
     except Exception as e:
         print(f"❌ Erro geral: {e}")
-        import traceback
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
-@app.route('/api/datalogger/autocadastro', methods=['POST'])
-def autocadastro_emergencia():
-    """Rota de emergência para autocadastro - sempre funciona"""
-    print("\n" + "="*60)
-    print("🚨 AUTOCADASTRO DE EMERGÊNCIA")
-    print("="*60)
-    
-    try:
-        if not request.is_json:
-            return jsonify({'error': 'Content-Type deve ser application/json'}), 400
-        
-        data = request.get_json()
-        print(f"📥 Dados recebidos: {data}")
-        
-        identificacao = data.get('identificacao', {})
-        mac_address = identificacao.get('mac', '').strip().upper()
-        
-        if not mac_address:
-            return jsonify({'error': 'MAC address é obrigatório'}), 400
-        
-        nome = identificacao.get('nome', f'Datalogger {mac_address[-8:]}')
-        modelo = identificacao.get('modelo', 'ESP32')
-        versao = identificacao.get('versao_firmware', '1.0.0')
-        
-        # Informações da localização
-        localizacao_info = identificacao.get('localizacao', {})
-        localizacao_nome = localizacao_info.get('nome', f'Local-{mac_address[-8:]}')
-        localizacao_tipo = localizacao_info.get('tipo', 'estufa')
-        
-        # Informações dos sensores
-        sensores_info = identificacao.get('sensores', [])
-        
-        conn = db.get_connection()
-        if not conn:
-            return jsonify({'error': 'Erro de conexão com o banco'}), 500
-        
-        with conn.cursor() as cursor:
-            # 1. Verificar se já existe
-            cursor.execute("""
-                SELECT d.id, dl.id as datalogger_id
-                FROM dispositivos d
-                LEFT JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
-            """, (mac_address,))
-            
-            existente = cursor.fetchone()
-            
-            if existente:
-                dispositivo_id = existente[0]
-                print(f"✅ Datalogger já existe: ID {dispositivo_id}")
-                
-                # Atualizar online
-                cursor.execute("""
-                    UPDATE dispositivos 
-                    SET online = true, ultima_comunicacao = %s
-                    WHERE id = %s
-                """, (datetime.now(), dispositivo_id))
-                conn.commit()
-                
-                return jsonify({
-                    'status': 'sucesso',
-                    'mensagem': 'Datalogger já cadastrado',
-                    'datalogger_id': dispositivo_id
-                }), 200
-            
-            # 2. Criar localização
-            cursor.execute("""
-                SELECT id FROM localizacoes WHERE nome = %s
-            """, (localizacao_nome,))
-            
-            localizacao = cursor.fetchone()
-            
-            if localizacao:
-                localizacao_id = localizacao[0]
-            else:
-                cursor.execute("""
-                    INSERT INTO localizacoes (nome, tipo, descricao)
-                    VALUES (%s, %s, %s)
-                    RETURNING id
-                """, (localizacao_nome, localizacao_tipo, f'Localização para {mac_address}'))
-                localizacao_id = cursor.fetchone()[0]
-            
-            # 3. Criar dispositivo
-            cursor.execute("""
-                INSERT INTO dispositivos (
-                    localizacao_id, nome, descricao, mac_address,
-                    tipo, modelo, versao_firmware, online, ultima_comunicacao
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-            """, (
-                localizacao_id,
-                nome,
-                f'Datalogger autocadastrado - MAC: {mac_address}',
-                mac_address,
-                'datalogger',
-                modelo,
-                versao,
-                True,
-                datetime.now()
-            ))
-            
-            dispositivo_id = cursor.fetchone()[0]
-            
-            # 4. Criar datalogger
-            cursor.execute("""
-                INSERT INTO dataloggers (dispositivo_id, quantidade_sensores, intervalo_leitura)
-                VALUES (%s, %s, %s)
-                RETURNING id
-            """, (dispositivo_id, len(sensores_info) if sensores_info else 3, 60))
-            
-            datalogger_id = cursor.fetchone()[0]
-            
-            # 5. Criar sensores
-            if not sensores_info:
-                # Sensores padrão
-                sensores_padrao = [
-                    ('Sensor Água', 'temperatura', '°C', 'agua', f'DS18B20_{datalogger_id}_agua'),
-                    ('Sensor Estufa', 'temperatura', '°C', 'estufa', f'DS18B20_{datalogger_id}_estufa'),
-                    ('Sensor Externa', 'temperatura', '°C', 'externa', f'DS18B20_{datalogger_id}_externa')
-                ]
-                for nome_sensor, tipo_sensor, unidade, posicao, endereco in sensores_padrao:
-                    cursor.execute("""
-                        INSERT INTO sensores (datalogger_id, nome, tipo, unidade, posicao, endereco, ativo)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """, (datalogger_id, nome_sensor, tipo_sensor, unidade, posicao, endereco, True))
-            else:
-                for sensor in sensores_info:
-                    cursor.execute("""
-                        INSERT INTO sensores (datalogger_id, nome, tipo, unidade, posicao, endereco, ativo)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """, (
-                        datalogger_id,
-                        sensor.get('nome', 'Sensor'),
-                        sensor.get('tipo', 'temperatura'),
-                        sensor.get('unidade', '°C'),
-                        sensor.get('posicao', 'desconhecido'),
-                        sensor.get('endereco', f'DS18B20_{datalogger_id}'),
-                        True
-                    ))
-            
-            # 6. Criar limites padrão
-            limites_padrao = [('agua', 30.0, 20.0), ('estufa', 35.0, 25.0), ('externa', 40.0, 15.0)]
-            for tipo_sensor, maximo, minimo in limites_padrao:
-                cursor.execute("""
-                    INSERT INTO limites_temperatura (localizacao_id, tipo_sensor, maximo, minimo)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (localizacao_id, tipo_sensor) DO NOTHING
-                """, (localizacao_id, tipo_sensor, maximo, minimo))
-            
-            conn.commit()
-            
-            print(f"✅ Datalogger criado com sucesso! ID: {dispositivo_id}")
-            
-            return jsonify({
-                'status': 'sucesso',
-                'mensagem': 'Datalogger cadastrado com sucesso!',
-                'datalogger_id': dispositivo_id
-            }), 201
-            
-    except Exception as e:
-        print(f"❌ Erro no autocadastro: {e}")
-        import traceback
-        traceback.print_exc()
-        if conn:
-            conn.rollback()
-        return jsonify({'error': str(e)}), 500
-    finally:
-        if conn:
-            conn.close()
 
-@app.route('/api/datalogger/config', methods=['GET'])
-def get_config_datalogger_esp32():
-    """
-    Retorna configurações do datalogger para o ESP32
-    Parâmetros: mac_address
-    """
-    mac_address = request.args.get('mac_address', '').strip().upper()
-    
-    if not mac_address:
-        return jsonify({'error': 'mac_address é obrigatório'}), 400
-    
-    conn = db.get_connection()
-    if not conn:
-        return jsonify({'error': 'Erro de conexão'}), 500
-    
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute("""
-                SELECT d.id, d.localizacao_id, dl.intervalo_leitura
-                FROM dispositivos d
-                JOIN dataloggers dl ON d.id = dl.dispositivo_id
-                WHERE d.mac_address = %s AND d.tipo = 'datalogger'
-            """, (mac_address,))
-            
-            dispositivo = cursor.fetchone()
-            if not dispositivo:
-                return jsonify({'error': 'Datalogger não encontrado'}), 404
-            
-            # Buscar limites de temperatura
-            cursor.execute("""
-                SELECT tipo_sensor, maximo, minimo
-                FROM limites_temperatura
-                WHERE localizacao_id = %s
-            """, (dispositivo['localizacao_id'],))
-            
-            limites = cursor.fetchall()
-            
-            limites_dict = {}
-            for limite in limites:
-                limites_dict[limite['tipo_sensor']] = {
-                    'max': float(limite['maximo']),
-                    'min': float(limite['minimo'])
-                }
-            
-            return jsonify({
-                'status': 'sucesso',
-                'config': {
-                    'intervalo_leitura': dispositivo['intervalo_leitura'],
-                    'limites': limites_dict
-                }
-            }), 200
-            
-    except Exception as e:
-        print(f"❌ Erro: {e}")
-        return jsonify({'error': str(e)}), 500
-    finally:
-        conn.close()
-
-
-# ============================================
-# FUNÇÕES AUXILIARES
-# ============================================
-
-def buscar_config_datalogger_simples(cursor, dispositivo_id):
-    """Busca configurações básicas do datalogger"""
-    cursor.execute("""
-        SELECT d.localizacao_id, dl.intervalo_leitura
-        FROM dispositivos d
-        JOIN dataloggers dl ON d.id = dl.dispositivo_id
-        WHERE d.id = %s
-    """, (dispositivo_id,))
-    
-    resultado = cursor.fetchone()
-    if not resultado:
-        return {'intervalo_leitura': 60, 'limites': {}}
-    
-    # Buscar limites
-    cursor.execute("""
-        SELECT tipo_sensor, maximo, minimo
-        FROM limites_temperatura
-        WHERE localizacao_id = %s
-    """, (resultado['localizacao_id'],))
-    
-    limites = cursor.fetchall()
-    limites_dict = {}
-    for limite in limites:
-        limites_dict[limite['tipo_sensor']] = {
-            'max': float(limite['maximo']),
-            'min': float(limite['minimo'])
-        }
-    
-    return {
-        'intervalo_leitura': resultado['intervalo_leitura'],
-        'limites': limites_dict
-    }
-
-
-def criar_limites_padrao(cursor, localizacao_id):
-    """Cria limites de temperatura padrão"""
-    limites_padrao = [
-        ('agua', 30.0, 20.0),
-        ('estufa', 35.0, 25.0),
-        ('externa', 40.0, 15.0)
-    ]
-    
-    for tipo, maximo, minimo in limites_padrao:
-        cursor.execute("""
-            INSERT INTO limites_temperatura (localizacao_id, tipo_sensor, maximo, minimo)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (localizacao_id, tipo_sensor) DO NOTHING
-        """, (localizacao_id, tipo, maximo, minimo))
-
-
-def verificar_limites_temperatura_simples(cursor, localizacao_id, posicao, valor, sensor_nome, timestamp):
-    """Verifica limites de temperatura e gera alertas"""
-    try:
-        cursor.execute("""
-            SELECT maximo, minimo 
-            FROM limites_temperatura 
-            WHERE localizacao_id = %s AND tipo_sensor = %s
-        """, (localizacao_id, posicao))
-        
-        limite = cursor.fetchone()
-        
-        if limite and (valor > limite['maximo'] or valor < limite['minimo']):
-            tipo_alerta = "TEMPERATURA_ALTA" if valor > limite['maximo'] else "TEMPERATURA_BAIXA"
-            
-            mensagem = (
-                f"Temperatura {posicao} ({sensor_nome}): {valor:.1f}°C "
-                f"{'acima' if valor > limite['maximo'] else 'abaixo'} do limite "
-                f"({limite['maximo'] if valor > limite['maximo'] else limite['minimo']}°C)"
-            )
-            
-            cursor.execute("""
-                INSERT INTO alertas (localizacao_id, tipo, severidade, mensagem, timestamp)
-                VALUES (%s, %s, %s, %s, %s)
-            """, (localizacao_id, tipo_alerta, 'MEDIA', mensagem, timestamp))
-            print(f"⚠️ Alerta: {mensagem}")
-            
-    except Exception as e:
-        print(f"⚠️ Erro ao verificar limites: {e}")
 # ============================================
 # ROTAS DA API PARA DATALOGGER - CONFIGURAÇÕES
 # ============================================
@@ -7734,78 +7014,6 @@ def atualizar_config_datalogger(datalogger_id):
         if conn:
             conn.close()
 
-@app.route('/api/configuracoes/datalogger/<int:datalogger_id>', methods=['PUT'])
-@login_required
-def atualizar_config_datalogger_api(datalogger_id):
-    """API para atualizar configurações do datalogger"""
-    try:
-        data = request.get_json()
-        
-        conn = db.get_connection()
-        if not conn:
-            return jsonify({'error': 'Erro de conexão'}), 500
-        
-        with conn.cursor() as cursor:
-            # Verificar permissão
-            if session['usuario_tipo'] != 'admin':
-                cursor.execute("""
-                    SELECT 1 FROM dispositivos d
-                    JOIN localizacoes l ON d.localizacao_id = l.id
-                    JOIN usuario_localizacao ul ON l.id = ul.localizacao_id
-                    WHERE d.id = %s AND ul.usuario_id = %s
-                """, (datalogger_id, session['usuario_id']))
-                
-                if not cursor.fetchone():
-                    return jsonify({'error': 'Acesso negado'}), 403
-            
-            # Atualizar dispositivo
-            if 'nome' in data:
-                cursor.execute("""
-                    UPDATE dispositivos 
-                    SET nome = %s, modelo = %s, descricao = %s, localizacao_id = %s
-                    WHERE id = %s
-                """, (data['nome'], data.get('modelo'), data.get('descricao'), 
-                      data.get('localizacao_id'), datalogger_id))
-            
-            # Atualizar intervalo do datalogger
-            if 'intervalo_leitura' in data:
-                cursor.execute("""
-                    UPDATE dataloggers 
-                    SET intervalo_leitura = %s
-                    WHERE dispositivo_id = %s
-                """, (data['intervalo_leitura'], datalogger_id))
-            
-            # Atualizar limites de temperatura
-            if 'limites' in data:
-                # Buscar localizacao_id
-                cursor.execute("SELECT localizacao_id FROM dispositivos WHERE id = %s", (datalogger_id,))
-                localizacao_id = cursor.fetchone()[0]
-                
-                limites = data['limites']
-                for posicao, valores in limites.items():
-                    cursor.execute("""
-                        INSERT INTO limites_temperatura (localizacao_id, tipo_sensor, maximo, minimo)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (localizacao_id, tipo_sensor) DO UPDATE SET
-                            maximo = EXCLUDED.maximo,
-                            minimo = EXCLUDED.minimo,
-                            updated_at = CURRENT_TIMESTAMP
-                    """, (localizacao_id, posicao, valores['max'], valores['min']))
-            
-            conn.commit()
-            
-            return jsonify({'status': 'sucesso', 'mensagem': 'Configurações atualizadas'}), 200
-            
-    except Exception as e:
-        print(f"❌ Erro: {e}")
-        import traceback
-        traceback.print_exc()
-        if conn:
-            conn.rollback()
-        return jsonify({'error': str(e)}), 500
-    finally:
-        if conn:
-            conn.close()
 
 @app.route('/api/datalogger/dados/historico/<int:datalogger_id>', methods=['GET'])
 @login_required
@@ -7818,7 +7026,7 @@ def obter_historico_datalogger(datalogger_id):
         if not conn:
             return jsonify({'error': 'Erro de conexão'}), 500
         
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+        with conn.cursor(row_factory=dict_row) as cursor:
             # Verificar permissão
             if session['usuario_tipo'] != 'admin':
                 cursor.execute("""
@@ -7842,7 +7050,7 @@ def obter_historico_datalogger(datalogger_id):
                 JOIN sensores s ON ls.sensor_id = s.id
                 JOIN dataloggers dl ON s.datalogger_id = dl.id
                 WHERE dl.dispositivo_id = %s
-                    AND ls.timestamp >= NOW() - INTERVAL '%s hours'
+                    AND ls.timestamp >= NOW() - (%s * INTERVAL '1 hour')
                 GROUP BY DATE_TRUNC('hour', ls.timestamp), ls.timestamp
                 ORDER BY ls.timestamp DESC
                 LIMIT 1000
@@ -7887,7 +7095,19 @@ def exportar_dados_datalogger(datalogger_id):
         if not conn:
             return jsonify({'error': 'Erro de conexão'}), 500
         
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            # Verificar permissão
+            if session['usuario_tipo'] != 'admin':
+                cursor.execute("""
+                    SELECT 1 FROM dispositivos d
+                    JOIN localizacoes l ON d.localizacao_id = l.id
+                    JOIN usuario_localizacao ul ON l.id = ul.localizacao_id
+                    WHERE d.id = %s AND ul.usuario_id = %s
+                """, (datalogger_id, session['usuario_id']))
+                
+                if not cursor.fetchone():
+                    return jsonify({'error': 'Acesso negado'}), 403
+            
             # Buscar dados
             cursor.execute("""
                 SELECT 
@@ -7899,7 +7119,7 @@ def exportar_dados_datalogger(datalogger_id):
                 JOIN sensores s ON ls.sensor_id = s.id
                 JOIN dataloggers dl ON s.datalogger_id = dl.id
                 WHERE dl.dispositivo_id = %s
-                    AND ls.timestamp >= NOW() - INTERVAL '%s hours'
+                    AND ls.timestamp >= NOW() - (%s * INTERVAL '1 hour')
                 GROUP BY ls.timestamp
                 ORDER BY ls.timestamp ASC
             """, (datalogger_id, horas))
@@ -7907,7 +7127,6 @@ def exportar_dados_datalogger(datalogger_id):
             dados = cursor.fetchall()
             
             # Criar CSV
-            import io
             output = io.StringIO()
             output.write("timestamp,agua,estufa,externa\n")
             
@@ -7975,6 +7194,7 @@ def configuracoes_datalogger(equipamento_id):
                                   'ultima_comunicacao', 'localizacao_id', 'localizacao_nome', 
                                   'localizacao_tipo', 'intervalo_leitura', 'quantidade_sensores']
             datalogger = dict(zip(colunas_datalogger, datalogger_row))
+            datalogger['online'] = calcular_status_online(datalogger.get('ultima_comunicacao'))
             
             # Buscar sensores
             cursor.execute("""
@@ -8023,7 +7243,6 @@ def configuracoes_datalogger(equipamento_id):
             
     except Exception as e:
         print(f"❌ Erro: {e}")
-        import traceback
         traceback.print_exc()
         flash('Erro ao carregar configurações', 'danger')
         return redirect(url_for('configuracoes'))
@@ -8037,41 +7256,135 @@ def configuracoes_datalogger(equipamento_id):
                          localizacoes=localizacoes,
                          usuario=session)
 
+@app.route('/api/alimentador/historico', methods=['POST'])
+def registrar_historico_alimentacao():
+    """Registra histórico de alimentação enviado pelo ESP32"""
+    try:
+        if not request.is_json:
+            return jsonify({'error': 'Content-Type deve ser application/json'}), 400
+        
+        data = request.get_json()
+        mac_address = extrair_mac(data)
+        
+        if not mac_address:
+            return jsonify({'error': 'MAC address é obrigatório'}), 400
+        
+        quantidade_racao = data.get('quantidade_racao', 0)
+        tempo_acionamento = data.get('tempo_acionamento', 0)
+        modo = data.get('modo', 'automatico')
+        timestamp_str = data.get('timestamp')
+        
+        conn = db.get_connection()
+        if not conn:
+            return jsonify({'error': 'Erro de conexão'}), 500
+        
+        with conn.cursor() as cursor:
+            # Buscar alimentador pelo MAC
+            cursor.execute("""
+                SELECT a.id
+                FROM dispositivos d
+                JOIN alimentadores a ON d.id = a.dispositivo_id
+                WHERE UPPER(TRIM(d.mac_address)) = %s AND d.tipo = 'alimentador'
+            """, (mac_address,))
+            
+            resultado = cursor.fetchone()
+            
+            if not resultado:
+                return jsonify({'error': 'Alimentador não encontrado'}), 404
+            
+            alimentador_id = resultado[0]
+            
+            # Converter timestamp
+            if timestamp_str:
+                try:
+                    timestamp = datetime.strptime(timestamp_str, '%Y-%m-%d %H:%M:%S')
+                except ValueError:
+                    timestamp = datetime.now()
+            else:
+                timestamp = datetime.now()
+            
+            # Inserir histórico
+            cursor.execute("""
+                INSERT INTO historico_alimentacao (alimentador_id, quantidade_racao, tempo_acionamento, timestamp, modo)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (alimentador_id, quantidade_racao, tempo_acionamento, timestamp, modo))
+            
+            conn.commit()
+            
+            return jsonify({
+                'status': 'sucesso',
+                'mensagem': 'Histórico registrado com sucesso'
+            }), 201
+            
+    except Exception as e:
+        print(f"❌ Erro ao registrar histórico: {e}")
+        if conn:
+            conn.rollback()
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn:
+            conn.close()
 
 
+@app.route('/api/status-geral', methods=['GET'])
+@login_required
+def api_status_geral():
+    """Retorna status atualizado de todos os equipamentos visíveis para o usuário (polling leve das páginas)"""
+    conn = db.get_connection()
+    if not conn:
+        return jsonify({'status': 'erro', 'mensagem': 'Erro de conexão'}), 500
 
+    try:
+        with conn.cursor() as cursor:
+            if session.get('usuario_tipo') == 'admin':
+                cursor.execute("""
+                    SELECT d.id, d.mac_address, d.ultima_comunicacao
+                    FROM dispositivos d
+                    ORDER BY d.id
+                """)
+            else:
+                cursor.execute("""
+                    SELECT DISTINCT d.id, d.mac_address, d.ultima_comunicacao
+                    FROM dispositivos d
+                    JOIN localizacoes l ON d.localizacao_id = l.id
+                    JOIN usuario_localizacao ul ON l.id = ul.localizacao_id
+                    WHERE ul.usuario_id = %s
+                    ORDER BY d.id
+                """, (session['usuario_id'],))
 
+            rows = cursor.fetchall()
+            equipamentos_status = []
+            online_count = 0
 
+            for eq_id, mac, ultima_com in rows:
+                is_online = calcular_status_online(ultima_com)
+                if is_online:
+                    online_count += 1
+                equipamentos_status.append({
+                    'id': eq_id,
+                    'mac_address': mac,
+                    'online': is_online,
+                    'ultima_comunicacao': ultima_com.strftime('%d/%m/%Y %H:%M:%S') if hasattr(ultima_com, 'strftime') else (str(ultima_com) if ultima_com else None)
+                })
 
+            total = len(equipamentos_status)
+            porcentagem = round((online_count / total) * 100, 1) if total > 0 else 0
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+            return jsonify({
+                'status': 'sucesso',
+                'timestamp': datetime.now().strftime('%H:%M:%S'),
+                'resumo': {
+                    'total_equipamentos': total,
+                    'equipamentos_online': online_count,
+                    'porcentagem_online': porcentagem
+                },
+                'equipamentos': equipamentos_status
+            }), 200
+    except Exception as e:
+        print(f"❌ Erro em /api/status-geral: {e}")
+        return jsonify({'status': 'erro', 'mensagem': str(e)}), 500
+    finally:
+        conn.close()
 
 
 if __name__ == '__main__':
